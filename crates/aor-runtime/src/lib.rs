@@ -90,6 +90,7 @@ impl Runtime {
             .unwrap_or_else(|| format!("{:?}", event.kind));
         self.store
             .append_observation(&kind, &event.detail, event.ts_ms)?;
+        let trace_id = aor::trace_id_from_detail(&event.detail);
         let mut findings = Vec::new();
         for gate in &self.gates {
             let mut ctx = Ctx {
@@ -101,7 +102,10 @@ impl Runtime {
                 Ok(found) => findings.extend(found),
                 Err(e) => findings.push(self.gate_failure("observe", &**gate, &e)),
             }
-            for record in ctx.emitted {
+            for mut record in ctx.emitted {
+                if record.trace_id.is_none() {
+                    record.trace_id = trace_id.clone();
+                }
                 self.store.append_record(&record)?;
             }
         }
@@ -165,14 +169,20 @@ pub fn render_findings(findings: &[Finding]) -> String {
     findings
         .iter()
         .map(|f| {
+            let code = f
+                .code
+                .as_deref()
+                .map(|code| format!(" [{code}]"))
+                .unwrap_or_default();
             format!(
-                "[{}] ({}) {}",
+                "[{}] ({}){} {}",
                 f.gate,
                 match f.severity {
                     Severity::Info => "info",
                     Severity::Warn => "warn",
                     Severity::High => "HIGH",
                 },
+                code,
                 f.message
             )
         })
@@ -203,6 +213,9 @@ mod tests {
         }
         fn records(&self, gate: Option<&str>, limit: usize) -> Result<Vec<Record>> {
             self.0.records(gate, limit)
+        }
+        fn records_by_trace(&self, trace_id: &str, limit: usize) -> Result<Vec<Record>> {
+            self.0.records_by_trace(trace_id, limit)
         }
         fn append_observation(
             &self,
@@ -316,8 +329,81 @@ mod tests {
     }
 
     #[test]
+    fn emitted_records_carry_the_event_trace_id() {
+        static EMIT: aor::GateDescriptor = aor::GateDescriptor {
+            name: "emit",
+            summary: "emits one record",
+            profiles: &[],
+        };
+        struct EmitGate;
+        impl Gate for EmitGate {
+            fn descriptor(&self) -> &'static aor::GateDescriptor {
+                &EMIT
+            }
+            fn observe(
+                &self,
+                event: &Event,
+                ctx: &mut dyn aor::GateContext,
+            ) -> Result<Vec<Finding>> {
+                ctx.emit(Record {
+                    id: 0,
+                    ts_ms: event.ts_ms,
+                    gate: "emit".to_string(),
+                    channel: None,
+                    severity: Severity::Info,
+                    summary: "emitted".to_string(),
+                    artifact: None,
+                    trace_id: None,
+                });
+                Ok(Vec::new())
+            }
+        }
+
+        let store = std::sync::Arc::new(MemStore::new());
+        let rt = Runtime::with_gates(
+            Box::new(ArcStore(store.clone())),
+            Box::new(MemArtifacts::new()),
+            vec![Box::new(EmitGate)],
+        );
+        rt.dispatch(&Event::new(
+            EventKind::ToolCall,
+            serde_json::json!({"traceId": "trace-runtime-1"}),
+        ))
+        .unwrap();
+        let traced = store.records_by_trace("trace-runtime-1", 10).unwrap();
+        assert_eq!(traced.len(), 1);
+        assert_eq!(traced[0].summary, "emitted");
+        assert_eq!(traced[0].trace_id.as_deref(), Some("trace-runtime-1"));
+        assert!(store
+            .records_by_trace("trace-other", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn sweep_runs_without_panic() {
         let (rt, _store) = rt();
         rt.sweep().expect("sweep ok");
+    }
+
+    #[test]
+    fn close_without_evidence_refuses_through_the_assembly() {
+        let (rt, _store) = rt();
+        let findings = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({"todo_id": "task-1"}),
+            ))
+            .expect("dispatch");
+        let close = findings
+            .iter()
+            .find(|f| f.gate == "close")
+            .expect("close gate finding");
+        assert_eq!(close.severity, Severity::High);
+        assert_eq!(
+            close.code.as_deref(),
+            Some(aor_close::codes::VERIFICATION_MISSING)
+        );
+        assert!(aor::Verdict::of(&findings).refused());
     }
 }

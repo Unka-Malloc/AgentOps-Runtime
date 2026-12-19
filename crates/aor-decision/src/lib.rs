@@ -130,6 +130,7 @@ impl Gate for DecisionGate {
                         severity: Severity::Info,
                         summary: format!("memo {memo_id} verified"),
                         artifact: Some(name.clone()),
+                        trace_id: None,
                     });
                     let mut finding = Finding::new(
                         "decision",

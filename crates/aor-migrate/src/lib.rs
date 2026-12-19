@@ -443,6 +443,9 @@ mod tests {
         fn records(&self, gate: Option<&str>, limit: usize) -> Result<Vec<Record>> {
             self.inner.records(gate, limit)
         }
+        fn records_by_trace(&self, trace_id: &str, limit: usize) -> Result<Vec<Record>> {
+            self.inner.records_by_trace(trace_id, limit)
+        }
         fn append_observation(
             &self,
             kind: &str,

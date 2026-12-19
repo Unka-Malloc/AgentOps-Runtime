@@ -61,6 +61,15 @@ Corollaries:
 
 ## Composition
 
+AOR owns host-neutral workflow gate contracts, findings and evidence references.
+The host owns operation execution, durable workflow execution, and enforcement.
+Lifecycle hook declarations, installation, and hook DSL lowering belong to
+external hook engines; AOR may consume lifecycle observations without duplicating
+those adapters. AOR does not implement repository-content auditing, reviewer
+agents, audit policy distribution, or publication custody. AOR evidence checks do
+not replace an independent content audit, and an audit receipt does not grant
+permission to publish.
+
 The two abstractions describe the same hosts on different axes:
 
 - a4aa answers *"what does this host natively speak?"* — its per-agent
@@ -74,3 +83,17 @@ input for this runtime's subset projection: it tells the runtime how
 much of the language a host can carry, and the runtime reports the
 remainder as an explicit `Incomplete` rather than shrinking its
 semantics to fit.
+
+## Current package organization
+
+- `aor` — gate-neutral core contracts and in-memory test implementations.
+- Independent `aor-<gate>` crates — one policy mechanism each, depending on
+  `aor` rather than sibling gates.
+- `aor-store` — the SQLite adapter, owning its schema and migrations.
+- `aor-migrate` — the import utility.
+- `aor-runtime` — the only all-gate assembly, plus the CLI and resident stdio
+  interface; gate evaluation records supplied events rather than executing
+  their described operations.
+
+These are package boundaries in this workspace. See
+[integration modes](integration-modes.md) for the current consumption contracts.

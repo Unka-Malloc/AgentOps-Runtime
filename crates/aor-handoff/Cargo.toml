@@ -1,7 +1,7 @@
 [package]
 name = "aor-handoff"
 description = "AgentOps-Runtime gate: Handoff-Protocol."
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-or-later"
@@ -14,6 +14,6 @@ name = "aor_handoff"
 path = "src/lib.rs"
 
 [dependencies]
-aor = { path = "../..", version = "0.1.0" }
+aor = { path = "../..", version = "0.3.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

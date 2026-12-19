@@ -101,6 +101,7 @@ impl Gate for WaitGate {
             severity: Severity::Warn,
             summary: message.clone(),
             artifact: None,
+            trace_id: None,
         });
         Ok(vec![Finding::new(DESCRIPTOR.name, Severity::Warn, message)])
     }

@@ -5,10 +5,11 @@
 //! and nothing else. This crate holds only gate-neutral machinery: the
 //! gate contract, event/finding/record types, the `Store` and
 //! `ArtifactSink` traits, the `Threshold` primitive (collect to a
-//! threshold, then emit — never block), and in-memory implementations for
-//! gate tests and dry runs.
+//! threshold, then emit — never block), shared evidence-binding
+//! machinery, and in-memory implementations for gate tests and dry runs.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,6 +38,170 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Lowercase hex sha256 of raw evidence bytes. Evidence producers and
+/// consumers share this one digest form so a declared digest never drifts
+/// from the bytes an artifact sink stores.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Whether `value` is the canonical 64-character hexadecimal sha256 form.
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The host-supplied trace id carried by an event detail object.
+///
+/// Accepts `trace_id`, `traceId` or `trace`, in that order. The value is
+/// trimmed and an empty value is treated as absent, so a host can pass an
+/// unresolved placeholder without creating an empty trace bucket.
+pub fn trace_id_from_detail(detail: &serde_json::Value) -> Option<String> {
+    ["trace_id", "traceId", "trace"]
+        .iter()
+        .find_map(|key| detail.get(*key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|trace| !trace.is_empty())
+        .map(str::to_string)
+}
+
+/// A reference to durable evidence: an artifact id plus the digest the
+/// caller declares for its bytes. Gates bind claims to artifacts through
+/// this pair; a bare reference cannot prove what it points at.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceRef {
+    /// Artifact id understood by the host's `ArtifactSink`.
+    pub artifact: String,
+    /// Declared lowercase hex sha256 of the artifact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl EvidenceRef {
+    pub fn new(artifact: impl Into<String>, sha256: Option<String>) -> Self {
+        Self {
+            artifact: artifact.into(),
+            sha256,
+        }
+    }
+
+    /// Parse an evidence reference from host JSON. Accepts a bare artifact
+    /// string (no digest) or an object with `artifact`/`id` and
+    /// `sha256`/`digest` keys. Empty artifact values yield `None`.
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        match value {
+            serde_json::Value::String(artifact) if !artifact.trim().is_empty() => Some(Self {
+                artifact: artifact.clone(),
+                sha256: None,
+            }),
+            serde_json::Value::Object(map) => {
+                let artifact = map
+                    .get("artifact")
+                    .or_else(|| map.get("id"))
+                    .and_then(|v| v.as_str())?
+                    .trim();
+                if artifact.is_empty() {
+                    return None;
+                }
+                let sha256 = map
+                    .get("sha256")
+                    .or_else(|| map.get("digest"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                Some(Self {
+                    artifact: artifact.to_string(),
+                    sha256,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Check the reference against the sink. A read failure is reported as
+    /// `ArtifactMissing`; the caller turns the result into a coded finding.
+    pub fn check(&self, artifacts: &dyn ArtifactSink) -> Result<EvidenceCheck> {
+        let bytes = match artifacts.read(&self.artifact) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(EvidenceCheck::ArtifactMissing),
+        };
+        let Some(declared) = self.sha256.as_deref() else {
+            return Ok(EvidenceCheck::DigestMissing);
+        };
+        if !is_sha256_hex(declared) {
+            return Ok(EvidenceCheck::DigestMalformed);
+        }
+        let computed = sha256_hex(&bytes);
+        if declared.eq_ignore_ascii_case(&computed) {
+            Ok(EvidenceCheck::Verified)
+        } else {
+            Ok(EvidenceCheck::DigestMismatch {
+                declared: declared.to_string(),
+                computed,
+            })
+        }
+    }
+}
+
+/// Outcome of verifying an [`EvidenceRef`] against an artifact sink.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EvidenceCheck {
+    /// Artifact exists and its bytes match the declared digest.
+    Verified,
+    /// The sink has no artifact under the referenced id.
+    ArtifactMissing,
+    /// The reference carries no digest, so it cannot be verified.
+    DigestMissing,
+    /// The declared digest is not a 64-character hex sha256.
+    DigestMalformed,
+    /// The artifact exists but does not match the declared digest.
+    DigestMismatch { declared: String, computed: String },
+}
+
+/// The verification evidence record shared by the verify producer and the
+/// close consumer. Kept in core because two gate crates must agree on the
+/// binding schema without importing each other's internals.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VerificationEvidence {
+    pub task: String,
+    pub head_sha: String,
+    pub command: String,
+    pub result: String,
+    pub ts_ms: u64,
+}
+
+impl VerificationEvidence {
+    /// Canonical JSON form written to the artifact sink.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("VerificationEvidence is infallibly serializable")
+    }
+
+    /// Lowercase hex sha256 of the canonical JSON — what a close request
+    /// declares as the evidence digest.
+    pub fn digest(&self) -> String {
+        sha256_hex(self.to_json().as_bytes())
+    }
+
+    /// Whether the recorded outcome counts as a passing check.
+    pub fn is_passing(&self) -> bool {
+        verification_passed(&self.result)
+    }
+}
+
+/// Passing verification vocabulary. Producers store the host's `result`
+/// verbatim; consumers use this one rule to decide whether it proves
+/// completion. Anything unrecognized is not passing.
+pub fn verification_passed(result: &str) -> bool {
+    matches!(
+        result.trim().to_ascii_lowercase().as_str(),
+        "pass" | "passed" | "ok" | "success" | "succeeded"
+    )
 }
 
 /// Execution channel a gate profile targets. Strength is decided by the
@@ -135,16 +300,56 @@ pub enum Severity {
     High,
 }
 
+/// One machine-readable repair step attached to a [`Finding`]. A host can
+/// switch on `action` and consume `params` without parsing `message`; the
+/// message stays the human-facing instruction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Repair {
+    /// Stable action id, e.g. `"payload.split_task"`.
+    pub action: String,
+    /// Human-facing one-line instruction for this action.
+    pub message: String,
+    /// Action parameters (budgets, resource names, deadlines, ...).
+    /// Absent when the action needs no values.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub params: serde_json::Value,
+}
+
+impl Repair {
+    pub fn new(action: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            message: message.into(),
+            params: serde_json::Value::Null,
+        }
+    }
+
+    /// Attach the machine-readable parameters for this action.
+    pub fn with_params(mut self, params: serde_json::Value) -> Self {
+        self.params = params;
+        self
+    }
+}
+
 /// A gate output. Gates emit findings; whether a finding blocks is the
-/// host channel's decision, never the gate's.
+/// host channel's decision, never the gate's. `code` is the stable,
+/// machine-readable rejection code for findings a host must act on; it is
+/// absent on purely informational findings. `repairs` carries structured
+/// remediation steps — present only when the gate can name a concrete fix.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub gate: &'static str,
     pub severity: Severity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     pub message: String,
     /// Optional durable artifact backing this finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
+    /// Structured repair steps, in the order a host should consider them.
+    /// Empty when the finding is informational or has no mechanical fix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repairs: Vec<Repair>,
 }
 
 impl Finding {
@@ -152,9 +357,42 @@ impl Finding {
         Self {
             gate,
             severity,
+            code: None,
             message: message.into(),
             artifact: None,
+            repairs: Vec::new(),
         }
+    }
+
+    /// A finding carrying a stable rejection/acceptance code.
+    pub fn coded(
+        gate: &'static str,
+        severity: Severity,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: Some(code.into()),
+            ..Self::new(gate, severity, message)
+        }
+    }
+
+    /// Attach a code to an existing finding.
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// Attach one structured repair step.
+    pub fn with_repair(mut self, repair: Repair) -> Self {
+        self.repairs.push(repair);
+        self
+    }
+
+    /// Attach structured repair steps in host consideration order.
+    pub fn with_repairs(mut self, repairs: impl IntoIterator<Item = Repair>) -> Self {
+        self.repairs.extend(repairs);
+        self
     }
 }
 
@@ -204,6 +442,11 @@ pub struct Record {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
+    /// Host-supplied trace this record belongs to. One event stamps the
+    /// same trace id onto every record it causes, so a ledger query can
+    /// reconstruct the full chain without parsing summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// A tracked work item. `state` is free-form so host
@@ -245,6 +488,28 @@ pub struct MemoryEntry {
 pub trait Store: Send + Sync {
     fn append_record(&self, r: &Record) -> Result<i64>;
     fn records(&self, gate: Option<&str>, limit: usize) -> Result<Vec<Record>>;
+
+    /// Records belonging to one host trace, newest first.
+    ///
+    /// Stores that can index the trace id should override this with an
+    /// indexed lookup. The default keeps older stores source-compatible by
+    /// scanning the unfiltered ledger; correctness is identical, only the
+    /// cost differs.
+    fn records_by_trace(&self, trace_id: &str, limit: usize) -> Result<Vec<Record>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for record in self.records(None, usize::MAX)? {
+            if record.trace_id.as_deref() == Some(trace_id) {
+                out.push(record);
+                if out.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
 
     /// Raw observation stream — uncurated, real-time.
     fn append_observation(&self, kind: &str, detail: &serde_json::Value, ts_ms: u64)
@@ -380,6 +645,17 @@ pub mod mem {
                 .collect())
         }
 
+        fn records_by_trace(&self, trace_id: &str, limit: usize) -> Result<Vec<Record>> {
+            let s = self.state.lock().map_err(|e| Error::msg(e.to_string()))?;
+            Ok(s.records
+                .iter()
+                .rev()
+                .filter(|r| r.trace_id.as_deref() == Some(trace_id))
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+
         fn append_observation(
             &self,
             kind: &str,
@@ -460,7 +736,7 @@ pub mod mem {
     impl ArtifactSink for MemArtifacts {
         fn write(&self, name: &str, bytes: &[u8]) -> Result<String> {
             let mut m = self.inner.lock().map_err(|e| Error::msg(e.to_string()))?;
-            // Artifact id == the caller's name, matching FsArtifacts'
+            // Artifact id == the caller's name, matching fs::FsArtifacts'
             // relative-path semantics: read() resolves the same string.
             let id = name.trim_start_matches('/').to_string();
             m.insert(id.clone(), bytes.to_vec());
@@ -472,59 +748,6 @@ pub mod mem {
             m.get(artifact)
                 .cloned()
                 .ok_or_else(|| Error::msg(format!("artifact not found: {artifact}")))
-        }
-    }
-
-    /// Filesystem `ArtifactSink` rooted at a data directory (e.g.
-    /// `~/.agentops/artifacts`). Artifact ids are relative paths.
-    pub struct FsArtifacts {
-        root: std::path::PathBuf,
-    }
-
-    impl FsArtifacts {
-        pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
-            Self { root: root.into() }
-        }
-    }
-
-    impl FsArtifacts {
-        /// Resolve `name` inside `root`, refusing `..`, root and prefix
-        /// components so an artifact id can never escape the sink.
-        fn contained(&self, name: &str) -> Result<(std::path::PathBuf, String)> {
-            use std::path::Component;
-            let mut rel = std::path::PathBuf::new();
-            for component in std::path::Path::new(name).components() {
-                match component {
-                    Component::Normal(seg) => rel.push(seg),
-                    Component::CurDir => {}
-                    _ => {
-                        return Err(Error::msg(format!(
-                            "artifact name escapes the sink root: {name}"
-                        )))
-                    }
-                }
-            }
-            if rel.as_os_str().is_empty() {
-                return Err(Error::msg("empty artifact name"));
-            }
-            let id = rel.to_string_lossy().to_string();
-            Ok((self.root.join(&rel), id))
-        }
-    }
-
-    impl ArtifactSink for FsArtifacts {
-        fn write(&self, name: &str, bytes: &[u8]) -> Result<String> {
-            let (path, id) = self.contained(name)?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| Error::msg(e.to_string()))?;
-            }
-            std::fs::write(&path, bytes).map_err(|e| Error::msg(e.to_string()))?;
-            Ok(id)
-        }
-
-        fn read(&self, artifact: &str) -> Result<Vec<u8>> {
-            let (path, _) = self.contained(artifact)?;
-            std::fs::read(path).map_err(|e| Error::msg(e.to_string()))
         }
     }
 
@@ -563,9 +786,74 @@ pub mod mem {
     }
 }
 
+/// Filesystem implementations for production use.
+/// Unlike `mem`, these sinks persist — `aor` binaries point them at a
+/// data directory such as `~/.agentops/artifacts`.
+pub mod fs {
+    use super::*;
+
+    /// Filesystem `ArtifactSink` rooted at a data directory (e.g.
+    /// `~/.agentops/artifacts`). Artifact ids are relative paths.
+    pub struct FsArtifacts {
+        root: std::path::PathBuf,
+    }
+
+    impl FsArtifacts {
+        pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
+            Self { root: root.into() }
+        }
+    }
+
+    impl FsArtifacts {
+        /// Resolve `name` inside `root`, refusing `..`, root and prefix
+        /// components so an artifact id can never escape the sink. The id is
+        /// a logical '/'-joined name on every platform — never an OS path.
+        fn contained(&self, name: &str) -> Result<(std::path::PathBuf, String)> {
+            use std::path::Component;
+            let mut rel = std::path::PathBuf::new();
+            let mut segments = Vec::new();
+            for component in std::path::Path::new(name).components() {
+                match component {
+                    Component::Normal(seg) => {
+                        rel.push(seg);
+                        segments.push(seg.to_string_lossy().into_owned());
+                    }
+                    Component::CurDir => {}
+                    _ => {
+                        return Err(Error::msg(format!(
+                            "artifact name escapes the sink root: {name}"
+                        )))
+                    }
+                }
+            }
+            if rel.as_os_str().is_empty() {
+                return Err(Error::msg("empty artifact name"));
+            }
+            let id = segments.join("/");
+            Ok((self.root.join(&rel), id))
+        }
+    }
+
+    impl ArtifactSink for FsArtifacts {
+        fn write(&self, name: &str, bytes: &[u8]) -> Result<String> {
+            let (path, id) = self.contained(name)?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| Error::msg(e.to_string()))?;
+            }
+            std::fs::write(&path, bytes).map_err(|e| Error::msg(e.to_string()))?;
+            Ok(id)
+        }
+
+        fn read(&self, artifact: &str) -> Result<Vec<u8>> {
+            let (path, _) = self.contained(artifact)?;
+            std::fs::read(path).map_err(|e| Error::msg(e.to_string()))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::mem::FsArtifacts;
+    use super::fs::FsArtifacts;
     use super::ArtifactSink;
 
     #[test]
@@ -602,5 +890,213 @@ mod verdict_tests {
         );
         assert!(Verdict::Refuse.refused());
         assert!(!Verdict::Warn.refused());
+    }
+
+    #[test]
+    fn coded_high_finding_refuses() {
+        let finding = Finding::coded("g", Severity::High, "g.rejected", "no");
+        assert_eq!(finding.code.as_deref(), Some("g.rejected"));
+        assert!(Verdict::of(&[finding]).refused());
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::{Finding, Repair, Severity};
+    use serde_json::json;
+
+    #[test]
+    fn finding_carries_ordered_repairs_and_serializes_them() {
+        let finding = Finding::coded("g", Severity::Warn, "g.over", "over")
+            .with_repair(Repair::new("g.first", "do first"))
+            .with_repairs([Repair::new("g.second", "do second").with_params(json!({"n": 2}))]);
+        assert_eq!(finding.repairs.len(), 2);
+        assert_eq!(finding.repairs[0].action, "g.first");
+        assert!(finding.repairs[0].params.is_null());
+
+        let value = serde_json::to_value(&finding).unwrap();
+        assert_eq!(value["repairs"][0]["action"], "g.first");
+        assert!(value["repairs"][0].get("params").is_none());
+        assert_eq!(value["repairs"][1]["params"]["n"], 2);
+    }
+
+    #[test]
+    fn findings_without_repairs_omit_the_field() {
+        let value = serde_json::to_value(Finding::new("g", Severity::Info, "ok")).unwrap();
+        assert!(value.get("repairs").is_none());
+
+        let decoded: Repair = serde_json::from_value(json!({
+            "action": "g.fix",
+            "message": "do it",
+        }))
+        .unwrap();
+        assert!(decoded.params.is_null());
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::mem::MemStore;
+    use super::{trace_id_from_detail, Record, Severity, Store};
+    use serde_json::json;
+
+    #[test]
+    fn trace_id_accepts_snake_kebab_and_short_keys() {
+        assert_eq!(
+            trace_id_from_detail(&json!({"trace_id": " trace-a "})).as_deref(),
+            Some("trace-a")
+        );
+        assert_eq!(
+            trace_id_from_detail(&json!({"traceId": "trace-b"})).as_deref(),
+            Some("trace-b")
+        );
+        assert_eq!(
+            trace_id_from_detail(&json!({"trace": "trace-c"})).as_deref(),
+            Some("trace-c")
+        );
+        assert!(trace_id_from_detail(&json!({"trace_id": "   "})).is_none());
+        assert!(trace_id_from_detail(&json!({"trace_id": 7})).is_none());
+        assert!(trace_id_from_detail(&json!({})).is_none());
+    }
+
+    #[test]
+    fn mem_store_queries_records_by_trace_newest_first() {
+        let store = MemStore::new();
+        let record = |trace: Option<&str>, gate: &str, summary: &str| Record {
+            id: 0,
+            ts_ms: 1,
+            gate: gate.to_string(),
+            channel: None,
+            severity: Severity::Info,
+            summary: summary.to_string(),
+            artifact: None,
+            trace_id: trace.map(str::to_string),
+        };
+        store
+            .append_record(&record(Some("trace-a"), "verify", "first"))
+            .unwrap();
+        store
+            .append_record(&record(Some("trace-b"), "resource", "other"))
+            .unwrap();
+        store
+            .append_record(&record(Some("trace-a"), "close", "second"))
+            .unwrap();
+        store
+            .append_record(&record(None, "handoff", "untraced"))
+            .unwrap();
+
+        let records = store.records_by_trace("trace-a", 10).unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.summary.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second", "first"]
+        );
+        assert!(records
+            .iter()
+            .all(|r| r.trace_id.as_deref() == Some("trace-a")));
+
+        let limited = store.records_by_trace("trace-a", 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].summary, "second");
+
+        assert!(store.records_by_trace("trace-b", 0).unwrap().is_empty());
+        assert!(store.records_by_trace("missing", 10).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::mem::MemArtifacts;
+    use super::{
+        is_sha256_hex, sha256_hex, verification_passed, ArtifactSink, EvidenceCheck, EvidenceRef,
+        VerificationEvidence,
+    };
+
+    #[test]
+    fn digest_is_canonical_sha256_hex() {
+        let digest = sha256_hex(b"abc");
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(is_sha256_hex(&digest));
+        assert!(is_sha256_hex(&digest.to_uppercase()));
+        assert!(!is_sha256_hex("abc"));
+        assert!(!is_sha256_hex(&"g".repeat(64)));
+    }
+
+    #[test]
+    fn evidence_ref_verifies_existing_artifact() {
+        let sink = MemArtifacts::new();
+        let artifact = sink.write("verify/t.json", b"{}").unwrap();
+        let reference = EvidenceRef::new(artifact.clone(), Some(sha256_hex(b"{}")));
+        assert_eq!(reference.check(&sink).unwrap(), EvidenceCheck::Verified);
+    }
+
+    #[test]
+    fn evidence_ref_rejects_missing_digest_and_drift() {
+        let sink = MemArtifacts::new();
+        let artifact = sink.write("verify/t.json", b"{}").unwrap();
+        assert_eq!(
+            EvidenceRef::new(artifact.clone(), None)
+                .check(&sink)
+                .unwrap(),
+            EvidenceCheck::DigestMissing
+        );
+        assert_eq!(
+            EvidenceRef::new(artifact.clone(), Some("not-a-digest".into()))
+                .check(&sink)
+                .unwrap(),
+            EvidenceCheck::DigestMalformed
+        );
+        let mismatch = EvidenceRef::new(artifact, Some("0".repeat(64)))
+            .check(&sink)
+            .unwrap();
+        assert!(matches!(mismatch, EvidenceCheck::DigestMismatch { .. }));
+        assert_eq!(
+            EvidenceRef::new("verify/missing.json", Some("0".repeat(64)))
+                .check(&sink)
+                .unwrap(),
+            EvidenceCheck::ArtifactMissing
+        );
+    }
+
+    #[test]
+    fn evidence_ref_parses_flat_and_object_forms() {
+        let flat = EvidenceRef::from_value(&serde_json::json!("verify/a.json")).unwrap();
+        assert_eq!(flat.artifact, "verify/a.json");
+        assert!(flat.sha256.is_none());
+
+        let object = EvidenceRef::from_value(&serde_json::json!({
+            "artifact": "verify/b.json",
+            "sha256": "ab".repeat(32),
+        }))
+        .unwrap();
+        assert_eq!(object.artifact, "verify/b.json");
+        assert_eq!(object.sha256.as_deref(), Some("ab".repeat(32).as_str()));
+
+        assert!(EvidenceRef::from_value(&serde_json::json!("")).is_none());
+        assert!(EvidenceRef::from_value(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn verification_evidence_binds_digest_and_outcome() {
+        let evidence = VerificationEvidence {
+            task: "t1".into(),
+            head_sha: "abcdef1".into(),
+            command: "cargo test".into(),
+            result: "PASS".into(),
+            ts_ms: 1,
+        };
+        assert!(evidence.is_passing());
+        assert_eq!(evidence.digest(), sha256_hex(evidence.to_json().as_bytes()));
+        for passing in ["pass", "passed", "OK", " success ", "succeeded"] {
+            assert!(verification_passed(passing), "{passing}");
+        }
+        for failing in ["fail", "failed", "error", "", "unknown"] {
+            assert!(!verification_passed(failing), "{failing}");
+        }
     }
 }

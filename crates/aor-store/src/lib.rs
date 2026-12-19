@@ -4,6 +4,9 @@
 //! raw observations, threshold counters, tracked todos and curated memory
 //! all persist to one SQLite database. Ordering matches
 //! `aor::mem::MemStore`: `records` and `memory` return newest-first.
+//! Records carry the host trace id behind `idx_records_trace_ts`, so
+//! `Store::records_by_trace` projects one trace without scanning the
+//! whole ledger.
 //!
 //! This crate is shared machinery, not a gate — it declares no
 //! `DESCRIPTOR` and implements no `Gate`.
@@ -14,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 /// Current schema version. Bump and append a migration step on change.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_V1: &str = "
 CREATE TABLE IF NOT EXISTS records(
@@ -70,6 +73,13 @@ CREATE INDEX IF NOT EXISTS idx_memory_kind ON memory(kind);
 const MIGRATION_V2: &str = "
 ALTER TABLE observations ADD COLUMN prev TEXT;
 ALTER TABLE observations ADD COLUMN hash TEXT;
+";
+
+/// v3: records carry the host trace they belong to, indexed so a ledger
+/// query for one trace does not scan every record.
+const MIGRATION_V3: &str = "
+ALTER TABLE records ADD COLUMN trace_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_records_trace_ts ON records(trace_id, ts_ms);
 ";
 
 fn err(e: impl std::fmt::Display) -> Error {
@@ -250,6 +260,16 @@ fn migrate(conn: &mut Connection) -> aor::Result<()> {
         .map_err(err)?;
         tx.commit().map_err(err)?;
     }
+    if version < 3 {
+        let tx = conn.transaction().map_err(err)?;
+        tx.execute_batch(MIGRATION_V3).map_err(err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_ms) VALUES (3, ?1)",
+            params![aor::now_ms() as i64],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+    }
     // Only stamp the header when a migration actually ran — an
     // unconditional pragma_update turns every read-only open into a
     // committed write.
@@ -288,15 +308,16 @@ impl Store for SqliteStore {
         let conn = self.lock()?;
         let channel = r.channel.as_ref().map(channel_to).transpose()?;
         conn.execute(
-            "INSERT INTO records(ts_ms, gate, channel, severity, summary, artifact)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO records(ts_ms, gate, channel, severity, summary, artifact, trace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 r.ts_ms as i64,
                 r.gate,
                 channel,
                 severity_to(&r.severity)?,
                 r.summary,
-                r.artifact
+                r.artifact,
+                r.trace_id
             ],
         )
         .map_err(err)?;
@@ -307,7 +328,7 @@ impl Store for SqliteStore {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, ts_ms, gate, channel, severity, summary, artifact
+                "SELECT id, ts_ms, gate, channel, severity, summary, artifact, trace_id
                  FROM records
                  WHERE (?1 IS NULL OR gate = ?1)
                  ORDER BY id DESC
@@ -324,12 +345,14 @@ impl Store for SqliteStore {
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, ts_ms, gate, channel, severity, summary, artifact) = row.map_err(err)?;
+            let (id, ts_ms, gate, channel, severity, summary, artifact, trace_id) =
+                row.map_err(err)?;
             out.push(Record {
                 id,
                 ts_ms: ts_ms as u64,
@@ -338,6 +361,50 @@ impl Store for SqliteStore {
                 severity: severity_from(severity)?,
                 summary,
                 artifact,
+                trace_id,
+            });
+        }
+        Ok(out)
+    }
+
+    fn records_by_trace(&self, trace_id: &str, limit: usize) -> aor::Result<Vec<Record>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ts_ms, gate, channel, severity, summary, artifact, trace_id
+                 FROM records
+                 WHERE trace_id = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![trace_id, limit as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ts_ms, gate, channel, severity, summary, artifact, trace_id) =
+                row.map_err(err)?;
+            out.push(Record {
+                id,
+                ts_ms: ts_ms as u64,
+                gate,
+                channel: channel.map(channel_from).transpose()?,
+                severity: severity_from(severity)?,
+                summary,
+                artifact,
+                trace_id,
             });
         }
         Ok(out)
@@ -540,6 +607,14 @@ mod tests {
             severity: Severity::Warn,
             summary: summary.to_string(),
             artifact: Some(format!("artifacts/{summary}.md")),
+            trace_id: None,
+        }
+    }
+
+    fn traced_record(gate: &str, summary: &str, ts_ms: u64, trace_id: &str) -> Record {
+        Record {
+            trace_id: Some(trace_id.to_string()),
+            ..record(gate, summary, ts_ms)
         }
     }
 
@@ -674,6 +749,92 @@ mod tests {
     }
 
     #[test]
+    fn trace_index_roundtrips_and_filters_newest_first() {
+        let (_dir, path) = db_path();
+        let store = SqliteStore::open(&path).unwrap();
+        store
+            .append_record(&traced_record("verify", "first", 100, "trace-a"))
+            .unwrap();
+        store
+            .append_record(&traced_record("resource", "other", 200, "trace-b"))
+            .unwrap();
+        store
+            .append_record(&traced_record("close", "second", 300, "trace-a"))
+            .unwrap();
+        store
+            .append_record(&record("handoff", "untraced", 400))
+            .unwrap();
+
+        let traced = store.records_by_trace("trace-a", 10).unwrap();
+        assert_eq!(
+            traced
+                .iter()
+                .map(|r| r.summary.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second", "first"]
+        );
+        assert!(traced
+            .iter()
+            .all(|r| r.trace_id.as_deref() == Some("trace-a")));
+        assert_eq!(traced[0].artifact.as_deref(), Some("artifacts/second.md"));
+
+        let limited = store.records_by_trace("trace-a", 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].summary, "second");
+        assert!(store.records_by_trace("trace-a", 0).unwrap().is_empty());
+        assert!(store.records_by_trace("missing", 10).unwrap().is_empty());
+        // The unfiltered projection still returns every row.
+        assert_eq!(store.records(None, 10).unwrap().len(), 4);
+
+        let conn = store.conn.lock().unwrap();
+        let indexed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_records_trace_ts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, 1, "trace index missing after migration");
+    }
+
+    #[test]
+    fn v2_database_migrates_to_trace_index_without_losing_records() {
+        let (_dir, path) = db_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute(
+                "INSERT INTO records(ts_ms, gate, channel, severity, summary, artifact)
+                 VALUES (100, 'handoff', NULL, 'warn', 'legacy', NULL)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+        }
+
+        let store = SqliteStore::open(&path).unwrap();
+        let legacy = store.records(None, 10).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].summary, "legacy");
+        assert!(legacy[0].trace_id.is_none());
+
+        store
+            .append_record(&traced_record("verify", "new", 200, "trace-migrated"))
+            .unwrap();
+        let traced = store.records_by_trace("trace-migrated", 10).unwrap();
+        assert_eq!(traced.len(), 1);
+        assert_eq!(traced[0].summary, "new");
+
+        let conn = store.conn.lock().unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
     fn migration_is_idempotent() {
         let (_dir, path) = db_path();
         let store = SqliteStore::open(&path).unwrap();
@@ -731,6 +892,76 @@ mod chain_tests {
             .unwrap();
         let r = store.verify_chain().unwrap();
         assert_eq!(r.broken_at, Some(1));
+    }
+
+    #[test]
+    fn mid_log_delete_breaks_at_the_row_after_the_hole() {
+        let (_d, store) = db();
+        for i in 0..4u64 {
+            store
+                .append_observation("k", &serde_json::json!({"i": i}), 1_000 + i)
+                .unwrap();
+        }
+        store
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM observations WHERE id = 2", [])
+            .unwrap();
+        let r = store.verify_chain().unwrap();
+        // row 3 still anchors on the deleted row 2's hash
+        assert_eq!(r.broken_at, Some(3));
+    }
+
+    #[test]
+    fn reordered_rows_break_the_chain() {
+        let (_d, store) = db();
+        for i in 0..3u64 {
+            store
+                .append_observation("k", &serde_json::json!({"i": i}), 1_000 + i)
+                .unwrap();
+        }
+        // Swap ids 2 and 3 — ORDER BY id now walks them out of sequence.
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE observations SET id = -1 WHERE id = 2;
+                 UPDATE observations SET id = 2 WHERE id = 3;
+                 UPDATE observations SET id = 3 WHERE id = -1;",
+            )
+            .unwrap();
+        let r = store.verify_chain().unwrap();
+        assert_eq!(r.broken_at, Some(2));
+    }
+
+    #[test]
+    fn a_forged_row_hash_still_breaks_the_next_link() {
+        let (_d, store) = db();
+        for i in 0..3u64 {
+            store
+                .append_observation("k", &serde_json::json!({"i": i}), 1_000 + i)
+                .unwrap();
+        }
+        // Rewrite row 2's detail AND recompute its checksum so the row
+        // itself verifies — the forgery is still caught because row 3's
+        // stored prev references the original hash.
+        let conn = store.lock().unwrap();
+        let (prev2, ts2, kind2): (String, i64, String) = conn
+            .query_row(
+                "SELECT prev, ts_ms, kind FROM observations WHERE id = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let forged = chain_hash(&prev2, ts2 as u64, &kind2, "{\"i\":9}");
+        conn.execute(
+            "UPDATE observations SET detail = ?1, hash = ?2 WHERE id = 2",
+            params!["{\"i\":9}", forged],
+        )
+        .unwrap();
+        drop(conn);
+        let r = store.verify_chain().unwrap();
+        assert_eq!(r.broken_at, Some(3));
     }
 
     #[test]

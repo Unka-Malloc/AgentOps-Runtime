@@ -84,6 +84,7 @@ impl Gate for DispatchGate {
             severity: Severity::Info,
             summary: format!("contract ok: {write_paths} write paths"),
             artifact: None,
+            trace_id: None,
         });
         Ok(vec![Finding::new(
             DESCRIPTOR.name,

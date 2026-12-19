@@ -24,8 +24,30 @@ fn data_home() -> PathBuf {
 fn open_runtime() -> aor::Result<Runtime> {
     let home = data_home();
     let store = aor_store::SqliteStore::open(home.join("agentops.db"))?;
-    let artifacts = aor::mem::FsArtifacts::new(home.join("artifacts"));
+    let artifacts = aor::fs::FsArtifacts::new(home.join("artifacts"));
     Ok(Runtime::new(Box::new(store), Box::new(artifacts)))
+}
+
+/// Ledger projection: an optional gate filter over either the whole
+/// record stream or one indexed trace. A trace query fetches the trace
+/// first and applies the gate filter afterwards so the limit counts rows
+/// the caller can actually see.
+fn query_records(
+    rt: &Runtime,
+    gate: Option<&str>,
+    trace_id: Option<&str>,
+    limit: usize,
+) -> aor::Result<Vec<aor::Record>> {
+    let Some(trace_id) = trace_id else {
+        return rt.store().records(gate, limit);
+    };
+    let cap = if gate.is_some() { usize::MAX } else { limit };
+    let mut rows = rt.store().records_by_trace(trace_id, cap)?;
+    if let Some(gate) = gate {
+        rows.retain(|record| record.gate == gate);
+    }
+    rows.truncate(limit);
+    Ok(rows)
 }
 
 /// NDJSON sidecar: one `aor serve` process keeps the store open and
@@ -97,7 +119,8 @@ fn serve() -> aor::Result<()> {
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(50) as usize;
                 let gate = params.get("gate").and_then(serde_json::Value::as_str);
-                match rt.store().records(gate, limit) {
+                let trace_id = aor::trace_id_from_detail(&params);
+                match query_records(&rt, gate, trace_id.as_deref(), limit) {
                     Ok(rs) => reply(serde_json::json!({"records": rs})),
                     Err(e) => serde_json::json!({"id": id, "error": e.to_string()}),
                 }
@@ -140,7 +163,7 @@ fn run_updates() -> aor::Result<()> {
             PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rel_script)
         };
         let detail = serde_json::json!({"tool": name, "script": script});
-        let findings = rt.dispatch(&Event::new(EventKind::ToolCall, detail.clone()))?;
+        let findings = rt.dispatch(&Event::new(EventKind::ToolCall, detail))?;
         let out = render_findings(&findings);
         if !out.is_empty() {
             println!("{out}");
@@ -184,7 +207,7 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  aor registry\n  aor observe <dispatch|compact|verify|close|toolcall> '<json>'\n  aor check <dispatch|compact|verify|close|toolcall> '<json>'\n        exit 0 allow, 10 warn, 20 refuse — the outbound-boundary entry\n  aor serve                         NDJSON sidecar: {{id, method, params}} per line — observe/check/sweep/records\n  aor sweep\n  aor update                        run auto_update tools enabled in config.json\n  aor verify-chain                  re-check the observation tamper-evidence chain\n  aor records [--gate G] [--limit N]\n  aor memory list [--kind K] [--limit N]\n  aor memory add --kind K --title T --body B [--tags a,b] [--source S]\n  aor import sqlite <db> <table> <kind>\n  aor import vault <dir>\n  aor import inbox <file>"
+        "usage:\n  aor registry\n  aor observe <dispatch|compact|verify|close|toolcall> '<json>'\n  aor check <dispatch|compact|verify|close|toolcall> '<json>'\n        exit 0 allow, 10 warn, 20 refuse — the outbound-boundary entry\n  aor serve                         NDJSON sidecar: {{id, method, params}} per line — observe/check/sweep/records\n  aor sweep\n  aor update                        run auto_update tools enabled in config.json\n  aor verify-chain                  re-check the observation tamper-evidence chain\n  aor records [--gate G] [--trace ID] [--limit N]\n  aor memory list [--kind K] [--limit N]\n  aor memory add --kind K --title T --body B [--tags a,b] [--source S]\n  aor import sqlite <db> <table> <kind>\n  aor import vault <dir>\n  aor import inbox <file>"
     );
     std::process::exit(2)
 }
@@ -301,7 +324,8 @@ fn run() -> aor::Result<()> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(50);
             let gate = flag_value(&args, "--gate");
-            for r in rt.store().records(gate.as_deref(), limit)? {
+            let trace_id = flag_value(&args, "--trace");
+            for r in query_records(&rt, gate.as_deref(), trace_id.as_deref(), limit)? {
                 println!("{}", serde_json::to_string(&r).unwrap_or_default());
             }
         }
