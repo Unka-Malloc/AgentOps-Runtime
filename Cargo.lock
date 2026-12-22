@@ -102,6 +102,7 @@ dependencies = [
  "aor-store",
  "aor-verify",
  "aor-wait",
+ "serde",
  "serde_json",
 ]
 

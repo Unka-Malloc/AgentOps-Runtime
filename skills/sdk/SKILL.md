@@ -13,7 +13,9 @@ or use `aor-runtime` for the all-gate assembly.
 - The host is Rust and wants enforcement primitives — findings and
   verdicts — wired into its own dispatch, hook and outbound channels.
 - For a separate process, the CLI and resident `aor serve` stdio protocol
-  are alternatives; see [integration modes](../../docs/integration-modes.md).
+  are alternatives. Pass the same `--data-dir <absolute-dir>` and optional
+  `--config <file>` to share storage with one-shot commands and `aor update`;
+  see [integration modes](../../docs/integration-modes.md).
 
 ## Canonical calls
 

@@ -68,8 +68,7 @@ impl SqliteStore {
         })
     }
 
-    /// `$AGENTOPS_HOME/agentops.db`, or `~/.agentops/agentops.db` when
-    /// `AGENTOPS_HOME` is unset.
+    /// `~/.agentops/agentops.db` under an absolute account home.
     pub fn default_path() -> aor::Result<PathBuf> {
         Ok(data_home()?.join("agentops.db"))
     }
@@ -187,17 +186,8 @@ pub fn account_home() -> aor::Result<PathBuf> {
 }
 
 /// Resolve the database, artifact and configuration root without a cwd fallback.
-fn data_home() -> aor::Result<PathBuf> {
-    if let Some(value) = std::env::var_os("AGENTOPS_HOME").filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(value);
-        if !path.is_absolute() {
-            return Err(Error::msg("AGENTOPS_HOME must be an absolute path"));
-        }
-        return Ok(path);
-    }
-    account_home()
-        .map(|home| home.join(".agentops"))
-        .map_err(|_| Error::msg("set an absolute AGENTOPS_HOME, HOME or USERPROFILE"))
+pub fn data_home() -> aor::Result<PathBuf> {
+    account_home().map(|home| home.join(".agentops"))
 }
 
 fn revision(conn: &Connection) -> aor::Result<usize> {
