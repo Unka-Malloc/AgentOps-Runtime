@@ -169,8 +169,23 @@ The CLI's SQLite store is the single source of truth — `records`
 dashboards and any vault export are read-only projections. Existing
 ledgers and curated notes migrate through `aor import`.
 
-The CLI uses `AGENTOPS_HOME`, or `~/.agentops` when unset. `aor-store`
-owns its schema and migrations; do not point the CLI at another service's
+Pass `aor --data-dir <absolute-dir> [--config <file>] <command>` to select
+the store and trusted JSON configuration. Without `--data-dir`, the CLI uses
+`.agentops` under an absolute `HOME` or `USERPROFILE`. Without a valid root,
+store access and updates fail. The optional default file is `config.json` in
+the data directory. A named file must exist. For example:
+
+```json
+{"storage":{"database":"ledger/agentops.db"},"auto_update":{"demo":false}}
+```
+
+`storage.database` is absolute or relative to the data directory and defaults
+to `agentops.db`. Artifacts stay under `artifacts/` in that directory, even
+when the database is elsewhere. `aor update` uses the same configuration
+and writes observations to the selected database. `auto_update` entries name
+executables, not shell commands; relative paths require an account home.
+`aor-store` commits each migration with its ledger row and SQLite header
+and refuses newer database formats. Do not point the CLI at another service's
 managed database. An embedded host supplies the `Store` and `ArtifactSink`
 boundaries and owns their durability.
 

@@ -16,71 +16,28 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-/// Current schema version. Bump and append a migration step on change.
-const SCHEMA_VERSION: i64 = 3;
+struct Migration {
+    sql: &'static str,
+    check: &'static str,
+}
 
-const MIGRATION_V1: &str = "
-CREATE TABLE IF NOT EXISTS records(
-    id INTEGER PRIMARY KEY,
-    ts_ms INTEGER NOT NULL,
-    gate TEXT NOT NULL,
-    channel TEXT,
-    severity TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    artifact TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_records_gate_ts ON records(gate, ts_ms);
-
-CREATE TABLE IF NOT EXISTS observations(
-    id INTEGER PRIMARY KEY,
-    ts_ms INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    detail TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS counters(
-    \"key\" TEXT NOT NULL,
-    ts_ms INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_counters_key_ts ON counters(\"key\", ts_ms);
-
-CREATE TABLE IF NOT EXISTS todos(
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    state TEXT NOT NULL,
-    owner TEXT,
-    updated_ms INTEGER NOT NULL,
-    detail TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_todos_state ON todos(state);
-
-CREATE TABLE IF NOT EXISTS memory(
-    id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL,
-    tags TEXT,
-    source TEXT,
-    created_ms INTEGER NOT NULL,
-    updated_ms INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_memory_kind ON memory(kind);
-";
-
-/// v2: the observation stream becomes tamper-evident — each row carries
-/// the previous row's checksum and its own, so rewrite/reorder/delete
-/// inside the log breaks the chain and is detectable offline.
-const MIGRATION_V2: &str = "
-ALTER TABLE observations ADD COLUMN prev TEXT;
-ALTER TABLE observations ADD COLUMN hash TEXT;
-";
-
-/// v3: records carry the host trace they belong to, indexed so a ledger
-/// query for one trace does not scan every record.
-const MIGRATION_V3: &str = "
-ALTER TABLE records ADD COLUMN trace_id TEXT;
-CREATE INDEX IF NOT EXISTS idx_records_trace_ts ON records(trace_id, ts_ms);
-";
+// Append only: the one-based position is the durable SQLite revision.
+// Prepare the check without executing it to validate previously committed DDL.
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        sql: include_str!("migrations/create_base.sql"),
+        check: "SELECT records.gate, observations.detail, counters.key, todos.state, memory.body
+                FROM records, observations, counters, todos, memory LIMIT 0",
+    },
+    Migration {
+        sql: include_str!("migrations/add_observation_chain.sql"),
+        check: "SELECT prev, hash FROM observations LIMIT 0",
+    },
+    Migration {
+        sql: include_str!("migrations/index_trace.sql"),
+        check: "SELECT trace_id FROM records INDEXED BY idx_records_trace_ts LIMIT 0",
+    },
+];
 
 fn err(e: impl std::fmt::Display) -> Error {
     Error::msg(e.to_string())
@@ -111,13 +68,9 @@ impl SqliteStore {
         })
     }
 
-    /// `$AGENTOPS_HOME/agentops.db`, or `~/.agentops/agentops.db` when
-    /// `AGENTOPS_HOME` is unset.
-    pub fn default_path() -> PathBuf {
-        if let Some(home) = std::env::var_os("AGENTOPS_HOME") {
-            return PathBuf::from(home).join("agentops.db");
-        }
-        home_dir().join(".agentops").join("agentops.db")
+    /// `~/.agentops/agentops.db` under an absolute account home.
+    pub fn default_path() -> aor::Result<PathBuf> {
+        Ok(data_home()?.join("agentops.db"))
     }
 
     fn lock(&self) -> aor::Result<MutexGuard<'_, Connection>> {
@@ -222,62 +175,92 @@ impl SqliteStore {
     }
 }
 
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+/// Absolute account directory for home-relative updater paths.
+pub fn account_home() -> aor::Result<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+        .find(|path| path.is_absolute())
+        .ok_or_else(|| Error::msg("set an absolute HOME or USERPROFILE"))
+}
+
+/// Resolve the database, artifact and configuration root without a cwd fallback.
+pub fn data_home() -> aor::Result<PathBuf> {
+    account_home().map(|home| home.join(".agentops"))
+}
+
+fn revision(conn: &Connection) -> aor::Result<usize> {
+    let header: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(err)?;
+    usize::try_from(header)
+        .ok()
+        .filter(|value| *value <= MIGRATIONS.len())
+        .ok_or_else(|| Error::msg(format!("unsupported database schema {header}")))
 }
 
 fn migrate(conn: &mut Connection) -> aor::Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations(
-            version INTEGER PRIMARY KEY,
-            applied_ms INTEGER NOT NULL
-        );",
-    )
-    .map_err(err)?;
-    let version: i64 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(err)?;
-    if version < 1 {
-        let tx = conn.transaction().map_err(err)?;
-        tx.execute_batch(MIGRATION_V1).map_err(err)?;
-        tx.execute(
-            "INSERT INTO schema_migrations(version, applied_ms) VALUES (1, ?1)",
-            params![aor::now_ms() as i64],
-        )
-        .map_err(err)?;
-        tx.commit().map_err(err)?;
+    if revision(conn)? == MIGRATIONS.len() {
+        return Ok(());
     }
-    if version < 2 {
-        let tx = conn.transaction().map_err(err)?;
-        tx.execute_batch(MIGRATION_V2).map_err(err)?;
-        tx.execute(
-            "INSERT INTO schema_migrations(version, applied_ms) VALUES (2, ?1)",
-            params![aor::now_ms() as i64],
-        )
-        .map_err(err)?;
-        tx.commit().map_err(err)?;
-    }
-    if version < 3 {
-        let tx = conn.transaction().map_err(err)?;
-        tx.execute_batch(MIGRATION_V3).map_err(err)?;
-        tx.execute(
-            "INSERT INTO schema_migrations(version, applied_ms) VALUES (3, ?1)",
-            params![aor::now_ms() as i64],
-        )
-        .map_err(err)?;
-        tx.commit().map_err(err)?;
-    }
-    // Only stamp the header when a migration actually ran — an
-    // unconditional pragma_update turns every read-only open into a
-    // committed write.
-    if version < SCHEMA_VERSION {
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+    loop {
+        // A concurrent opener may have advanced the header while we waited.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
+        let applied = revision(&tx)?;
+        let Some(step) = MIGRATIONS.get(applied) else {
+            return Ok(());
+        };
+        let next = applied + 1;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations(
+                version INTEGER PRIMARY KEY,
+                applied_ms INTEGER NOT NULL
+            );",
+        )
+        .map_err(err)?;
+        let recorded: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if recorded > MIGRATIONS.len() as i64 {
+            return Err(Error::msg(format!(
+                "unsupported registered migration {recorded}"
+            )));
+        }
+        if recorded >= next as i64 {
+            // Older writers committed the ledger before stamping user_version.
+            let registered: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
+                    [next],
+                    |row| row.get(0),
+                )
+                .map_err(err)?;
+            if !registered {
+                return Err(Error::msg(format!("missing registered migration {next}")));
+            }
+        } else {
+            tx.execute_batch(step.sql).map_err(err)?;
+            tx.execute(
+                "INSERT INTO schema_migrations(version, applied_ms) VALUES (?1, ?2)",
+                params![next, aor::now_ms() as i64],
+            )
+            .map_err(err)?;
+        }
+        tx.prepare(step.check)
+            .map_err(|e| Error::msg(format!("migration {next} schema mismatch: {e}")))?;
+        tx.pragma_update(None, "user_version", next).map_err(err)?;
+        tx.commit().map_err(err)?;
+        if next == MIGRATIONS.len() {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 // Enums persist as their serde kebab-case text ("warn", "managed-dispatch").
@@ -799,12 +782,13 @@ mod tests {
     }
 
     #[test]
-    fn v2_database_migrates_to_trace_index_without_losing_records() {
+    fn unindexed_database_migrates_to_trace_index_without_losing_records() {
         let (_dir, path) = db_path();
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(MIGRATION_V1).unwrap();
-            conn.execute_batch(MIGRATION_V2).unwrap();
+            for step in &MIGRATIONS[..2] {
+                conn.execute_batch(step.sql).unwrap();
+            }
             conn.execute(
                 "INSERT INTO records(ts_ms, gate, channel, severity, summary, artifact)
                  VALUES (100, 'handoff', NULL, 'warn', 'legacy', NULL)",
@@ -831,7 +815,80 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(version, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn future_database_is_rejected_before_any_schema_write() {
+        let (_dir, path) = db_path();
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 9999).unwrap();
+        drop(conn);
+        let original = std::fs::read(&path).unwrap();
+        assert!(SqliteStore::open(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn failed_registration_rolls_back_only_its_step_and_reopens() {
+        let (_dir, path) = db_path();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL);
+            CREATE TRIGGER stop_at_trace BEFORE INSERT ON schema_migrations
+            WHEN EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name='trace_id')
+            BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+        assert!(SqliteStore::open(&path).is_err());
+        let registered: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(registered > 0);
+        let header: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(header, registered);
+        let has_trace = || {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name='trace_id')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(!has_trace());
+        conn.execute_batch("DROP TRIGGER stop_at_trace").unwrap();
+        SqliteStore::open(&path).unwrap();
+        assert!(has_trace());
+    }
+
+    #[test]
+    fn interrupted_old_upgrade_requires_matching_schema_and_registration() {
+        let (_dir, path) = db_path();
+        drop(SqliteStore::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        SqliteStore::open(&path).unwrap();
+        let latest: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let header: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(header, latest);
+        conn.execute_batch(
+            "DROP INDEX idx_records_trace_ts; ALTER TABLE records DROP COLUMN trace_id;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", latest - 1)
+            .unwrap();
+        assert!(SqliteStore::open(&path).is_err());
+        let header: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(header, latest - 1);
     }
 
     #[test]
@@ -849,13 +906,13 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(version, MIGRATIONS.len() as i64);
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(applied, SCHEMA_VERSION);
+        assert_eq!(applied, MIGRATIONS.len() as i64);
     }
 }
 

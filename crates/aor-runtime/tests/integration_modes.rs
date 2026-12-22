@@ -25,8 +25,9 @@ impl Fixture {
 
     fn invoke(&self, args: &[&str], input: &str) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_aor"))
+            .arg("--data-dir")
+            .arg(&self.root)
             .args(args)
-            .env("AGENTOPS_HOME", &self.root)
             .current_dir(&self.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -61,6 +62,181 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).expect("remove self-created fixture directory");
     }
+}
+
+#[test]
+fn missing_or_relative_data_roots_never_use_the_working_directory() {
+    let fixture = Fixture::new();
+    for arg in ["records", "update", "verify-chain"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aor"));
+        cmd.current_dir(&fixture.root)
+            .arg(arg)
+            .env_remove("HOME")
+            .env_remove("USERPROFILE");
+        assert!(!cmd.output().unwrap().status.success());
+        for value in ["", ".", "relative"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_aor"))
+                .current_dir(&fixture.root)
+                .args([arg, "--data-dir", value])
+                .env("HOME", &fixture.root)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--data-dir"));
+            let output = cmd
+                .env("HOME", value)
+                .env("USERPROFILE", value)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("HOME"));
+        }
+    }
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+    let fallback = fixture.root.join("account");
+    assert!(Command::new(env!("CARGO_BIN_EXE_aor"))
+        .arg("records")
+        .current_dir(&fixture.root)
+        .env("HOME", "")
+        .env("USERPROFILE", &fallback)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(fallback.join(".agentops/agentops.db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_updater_requires_an_account_and_runs_as_one_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let account = fixture.root.join("account");
+    fs::create_dir(&account).unwrap();
+    let name = "update tool; echo shell";
+    let script = account.join(name);
+    fs::write(&script, "#!/bin/sh\nprintf ok > ran\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fixture.root.join("config.json"),
+        json!({"auto_update":{"demo": name}}).to_string(),
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aor"));
+    cmd.args(["update", "--data-dir"])
+        .arg(&fixture.root)
+        .current_dir(&fixture.root)
+        .env_remove("HOME")
+        .env_remove("USERPROFILE");
+    assert!(!cmd.output().unwrap().status.success());
+    assert!(!fixture.root.join("ran").exists());
+    let output = cmd.env("HOME", account).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(fixture.root.join("ran")).unwrap(), b"ok");
+}
+
+#[test]
+fn missing_explicit_config_or_bad_storage_does_not_open_a_default_database() {
+    let fixture = Fixture::new();
+    for args in [
+        &["records", "--config", "missing.json"][..],
+        &["update", "--config", ""],
+        &["verify-chain", "--config"],
+        &["records", "--data-dir", "."],
+    ] {
+        assert!(!fixture.invoke(args, "").status.success());
+    }
+    for contents in [
+        "{",
+        r#"{"storage":{"database":""}}"#,
+        r#"{"storage":{"database":null}}"#,
+        r#"{"storage":{"database":42}}"#,
+    ] {
+        fs::write(fixture.root.join("config.json"), contents).unwrap();
+        assert!(!fixture.invoke(&["records"], "").status.success());
+    }
+    assert!(!fixture.root.join("agentops.db").exists());
+}
+
+#[test]
+fn sidecar_and_cli_share_configured_database_and_data_root_artifacts() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.root.join("config.json"),
+        json!({"storage":{"database":"nested/ledger.db"}}).to_string(),
+    )
+    .unwrap();
+    let event = json!({"id":1,"method":"observe","params":{"kind":"verify","detail":{
+        "task":"shared","head_sha":"0123456789abcdef","command":"cargo test","result":"pass"
+    }}});
+    let replies = fixture.serve(&format!("{event}\n"));
+    assert_eq!(result(&replies[0], json!(1))["verdict"], "allow");
+    assert!(fixture.root.join("nested/ledger.db").is_file());
+    assert!(fixture
+        .root
+        .join("artifacts/verify/shared-0123456789abcdef.json")
+        .is_file());
+    let records = fixture.invoke(&["records", "--gate", "verify"], "");
+    assert!(records.status.success());
+    assert!(String::from_utf8_lossy(&records.stdout).contains("shared-0123456789abcdef.json"));
+    assert!(!fixture.root.join("agentops.db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_config_controls_both_updater_and_observation_chain() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let root = fixture.root.join("data");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("config.json"), "invalid").unwrap();
+    let script = fixture.root.join("update tool");
+    fs::write(&script, "#!/bin/sh\nprintf ok > ran\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let database = fixture.root.join("store/ledger.db");
+    let config = fixture.root.join("launch.json");
+    fs::write(
+        &config,
+        json!({
+            "storage":{"database":database},
+            "auto_update":{"demo":script,"disabled":false}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let invoke = |cmd: &str| {
+        Command::new(env!("CARGO_BIN_EXE_aor"))
+            .current_dir(&fixture.root)
+            .env_remove("HOME")
+            .env_remove("USERPROFILE")
+            .arg("--config")
+            .arg(&config)
+            .arg(cmd)
+            .arg("--data-dir")
+            .arg(&root)
+            .output()
+            .unwrap()
+    };
+    let update = invoke("update");
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    assert_eq!(fs::read(fixture.root.join("ran")).unwrap(), b"ok");
+    assert!(database.is_file());
+    let chain = invoke("verify-chain");
+    assert!(chain.status.success());
+    let report = String::from_utf8(chain.stdout).unwrap();
+    assert!(
+        report.contains("broken_at=none") && !report.contains("checked=0 "),
+        "{report}"
+    );
+    assert!(!root.join("agentops.db").exists());
 }
 
 fn result(reply: &Value, id: Value) -> &Value {

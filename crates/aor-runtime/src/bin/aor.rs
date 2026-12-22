@@ -6,26 +6,131 @@
 //! resident behind NDJSON for non-Rust hosts; `update` runs the tool
 //! updaters named by `auto_update` in config.json; `verify-chain`
 //! re-checks the observation tamper-evidence chain.
-//! Data home: `$AGENTOPS_HOME` or `~/.agentops` (agentops.db + artifacts/).
+//! Data home: `--data-dir` or `~/.agentops`. `--config` selects the launch JSON.
 
 use aor::{Enforcement, Event, EventKind, MemoryEntry, ProfileState};
 use aor_runtime::{gate_descriptors, render_findings, Runtime};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// The data directory is where the canonical store lives — derive it
-/// from the store's own default so the two never drift.
-fn data_home() -> PathBuf {
-    aor_store::SqliteStore::default_path()
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".agentops"))
+#[derive(Default)]
+struct Options {
+    data_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
 }
 
-fn open_runtime() -> aor::Result<Runtime> {
-    let home = data_home();
-    let store = aor_store::SqliteStore::open(home.join("agentops.db"))?;
-    let artifacts = aor::fs::FsArtifacts::new(home.join("artifacts"));
-    Ok(Runtime::new(Box::new(store), Box::new(artifacts)))
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Config {
+    storage: Storage,
+    auto_update: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default)]
+struct Storage {
+    database: PathBuf,
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Self {
+            database: "agentops.db".into(),
+        }
+    }
+}
+
+struct Launch {
+    database: PathBuf,
+    artifacts: PathBuf,
+    config_path: PathBuf,
+    auto_update: BTreeMap<String, serde_json::Value>,
+}
+
+impl Options {
+    fn parse(args: &mut Vec<String>) -> aor::Result<Self> {
+        let mut options = Self::default();
+        let mut index = 0;
+        while index < args.len() {
+            let slot = match args[index].as_str() {
+                "--data-dir" => &mut options.data_dir,
+                "--config" => &mut options.config,
+                "--gate" | "--trace" | "--limit" | "--kind" | "--title" | "--body" | "--tags"
+                | "--source" => {
+                    index += 2;
+                    continue;
+                }
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            };
+            let flag = args.remove(index);
+            if slot.is_some() {
+                return Err(aor::Error::msg(format!("duplicate {flag}")));
+            }
+            if !args
+                .get(index)
+                .is_some_and(|s| !s.trim().is_empty() && !s.starts_with("--"))
+            {
+                return Err(aor::Error::msg(format!("{flag} needs a path")));
+            }
+            *slot = Some(PathBuf::from(args.remove(index)));
+        }
+        if options
+            .data_dir
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(aor::Error::msg("--data-dir must be an absolute path"));
+        }
+        Ok(options)
+    }
+
+    fn load(&self) -> aor::Result<Launch> {
+        let root = self
+            .data_dir
+            .clone()
+            .map_or_else(aor_store::data_home, Ok)?;
+        let config_path = self
+            .config
+            .clone()
+            .unwrap_or_else(|| root.join("config.json"));
+        let config: Config = match std::fs::read(&config_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| aor::Error::msg(format!("invalid {}: {e}", config_path.display())))?,
+            Err(e) if self.config.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+                Config::default()
+            }
+            Err(e) => {
+                return Err(aor::Error::msg(format!(
+                    "read {}: {e}",
+                    config_path.display()
+                )))
+            }
+        };
+        let database = root.join(&config.storage.database);
+        if !database.is_absolute()
+            || config.storage.database.file_name().is_none()
+            || config.storage.database.to_string_lossy().trim().is_empty()
+        {
+            return Err(aor::Error::msg("storage.database must name a file"));
+        }
+        Ok(Launch {
+            database,
+            artifacts: root.join("artifacts"),
+            config_path,
+            auto_update: config.auto_update,
+        })
+    }
+}
+
+impl Launch {
+    fn open_runtime(&self) -> aor::Result<Runtime> {
+        let store = aor_store::SqliteStore::open(&self.database)?;
+        let artifacts = aor::fs::FsArtifacts::new(self.artifacts.clone());
+        Ok(Runtime::new(Box::new(store), Box::new(artifacts)))
+    }
 }
 
 /// Ledger projection: an optional gate filter over either the whole
@@ -56,9 +161,8 @@ fn query_records(
 ///   {"id":N,"method":"observe|check","params":{"kind":K,"detail":{}}}
 ///   {"id":N,"method":"sweep"}   {"id":N,"method":"records","params":{"limit":M}}
 /// Replies: {"id":N,"result":{...}} or {"id":N,"error":"..."}.
-fn serve() -> aor::Result<()> {
+fn serve(rt: Runtime) -> aor::Result<()> {
     use std::io::{BufRead, Write};
-    let rt = open_runtime()?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -138,30 +242,27 @@ fn serve() -> aor::Result<()> {
 /// The update logic stays in each tool's own script (locking, version
 /// checks, restart steps); aor contributes the enable switch and
 /// observed, recorded execution.
-fn run_updates() -> aor::Result<()> {
-    let home = data_home();
-    let cfg_path = home.join("config.json");
-    let cfg: serde_json::Value = std::fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or(serde_json::Value::Null);
-    let jobs = cfg
-        .get("auto_update")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let rt = open_runtime()?;
-    let mut ran = false;
-    for (name, spec) in &jobs {
-        let Some(rel_script) = spec.as_str() else {
+fn run_updates(launch: Launch) -> aor::Result<()> {
+    let mut scripts = Vec::new();
+    for (name, spec) in &launch.auto_update {
+        let Some(path) = spec.as_str() else {
             continue;
         };
-        ran = true;
-        let script = if rel_script.starts_with('/') {
-            PathBuf::from(rel_script)
-        } else {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rel_script)
-        };
+        let mut script = PathBuf::from(path);
+        if !script.is_absolute() {
+            script = aor_store::account_home()?.join(script);
+        }
+        scripts.push((name, script));
+    }
+    let rt = launch.open_runtime()?;
+    if scripts.is_empty() {
+        println!(
+            "no auto_update tools enabled in {}",
+            launch.config_path.display()
+        );
+        return Ok(());
+    }
+    for (name, script) in scripts {
         let detail = serde_json::json!({"tool": name, "script": script});
         let findings = rt.dispatch(&Event::new(EventKind::ToolCall, detail))?;
         let out = render_findings(&findings);
@@ -179,9 +280,7 @@ fn run_updates() -> aor::Result<()> {
             println!("update {name}: refused");
             continue;
         }
-        let status = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script)
+        let status = std::process::Command::new(&script)
             .status()
             .map_err(|e| aor::Error::msg(format!("launch {name}: {e}")))?;
         let code = status.code().unwrap_or(-1);
@@ -191,9 +290,6 @@ fn run_updates() -> aor::Result<()> {
             aor::now_ms(),
         )?;
         println!("update {name}: exit {code}");
-    }
-    if !ran {
-        println!("no auto_update tools enabled in {}", cfg_path.display());
     }
     Ok(())
 }
@@ -206,6 +302,7 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 }
 
 fn usage() -> ! {
+    eprintln!("aor [--data-dir <absolute-dir>] [--config <file>] <command> [args]");
     eprintln!(
         "usage:\n  aor registry\n  aor observe <dispatch|compact|verify|close|toolcall> '<json>'\n  aor check <dispatch|compact|verify|close|toolcall> '<json>'\n        exit 0 allow, 10 warn, 20 refuse — the outbound-boundary entry\n  aor serve                         NDJSON sidecar: {{id, method, params}} per line — observe/check/sweep/records\n  aor sweep\n  aor update                        run auto_update tools enabled in config.json\n  aor verify-chain                  re-check the observation tamper-evidence chain\n  aor records [--gate G] [--trace ID] [--limit N]\n  aor memory list [--kind K] [--limit N]\n  aor memory add --kind K --title T --body B [--tags a,b] [--source S]\n  aor import sqlite <db> <table> <kind>\n  aor import vault <dir>\n  aor import inbox <file>"
     );
@@ -231,7 +328,9 @@ fn main() {
 }
 
 fn run() -> aor::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let options = Options::parse(&mut args)?;
+    let open_runtime = || options.load()?.open_runtime();
     match args.first().map(String::as_str) {
         Some("registry") => {
             for d in gate_descriptors() {
@@ -294,10 +393,10 @@ fn run() -> aor::Result<()> {
                 }
             }
         }
-        Some("serve") => serve()?,
-        Some("update") => run_updates()?,
+        Some("serve") => serve(open_runtime()?)?,
+        Some("update") => run_updates(options.load()?)?,
         Some("verify-chain") => {
-            let store = aor_store::SqliteStore::open(data_home().join("agentops.db"))?;
+            let store = aor_store::SqliteStore::open(options.load()?.database)?;
             let report = store.verify_chain()?;
             println!(
                 "checked={} legacy={} broken_at={}",

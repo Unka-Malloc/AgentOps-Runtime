@@ -97,8 +97,11 @@ store for each request; it does not execute host operations.
 
 ## Persistence and enforcement
 
-CLI and stdio modes use `AGENTOPS_HOME`, or `~/.agentops` when unset, for
-`agentops.db` and `artifacts/`. They retain records across process restarts.
+CLI and stdio modes accept `--data-dir <absolute-dir>` (default `~/.agentops`)
+and `--config <file>` (default `config.json` in that directory). Use the same
+options on each invocation to share records. `storage.database` overrides
+`agentops.db`; relative database paths and `artifacts/` use the data directory,
+not the configuration file's directory. Only the default config can be absent.
 `aor-store` opens its own schema and runs its migrations: use an AOR-owned
 data directory, never another service's managed database. An embedded host
 supplies its own `Store`/`ArtifactSink` boundary instead of redirecting the
