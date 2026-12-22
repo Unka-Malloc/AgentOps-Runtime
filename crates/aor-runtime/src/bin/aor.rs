@@ -12,19 +12,13 @@ use aor::{Enforcement, Event, EventKind, MemoryEntry, ProfileState};
 use aor_runtime::{gate_descriptors, render_findings, Runtime};
 use std::path::PathBuf;
 
-/// The data directory is where the canonical store lives — derive it
-/// from the store's own default so the two never drift.
-fn data_home() -> PathBuf {
-    aor_store::SqliteStore::default_path()
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".agentops"))
+fn open_runtime() -> aor::Result<Runtime> {
+    open_runtime_at(aor_store::SqliteStore::default_path()?)
 }
 
-fn open_runtime() -> aor::Result<Runtime> {
-    let home = data_home();
-    let store = aor_store::SqliteStore::open(home.join("agentops.db"))?;
-    let artifacts = aor::fs::FsArtifacts::new(home.join("artifacts"));
+fn open_runtime_at(path: PathBuf) -> aor::Result<Runtime> {
+    let store = aor_store::SqliteStore::open(&path)?;
+    let artifacts = aor::fs::FsArtifacts::new(path.with_file_name("artifacts"));
     Ok(Runtime::new(Box::new(store), Box::new(artifacts)))
 }
 
@@ -139,8 +133,8 @@ fn serve() -> aor::Result<()> {
 /// checks, restart steps); aor contributes the enable switch and
 /// observed, recorded execution.
 fn run_updates() -> aor::Result<()> {
-    let home = data_home();
-    let cfg_path = home.join("config.json");
+    let database = aor_store::SqliteStore::default_path()?;
+    let cfg_path = database.with_file_name("config.json");
     let cfg: serde_json::Value = std::fs::read_to_string(&cfg_path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -150,18 +144,23 @@ fn run_updates() -> aor::Result<()> {
         .and_then(serde_json::Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let rt = open_runtime()?;
-    let mut ran = false;
+    let mut scripts = Vec::new();
     for (name, spec) in &jobs {
-        let Some(rel_script) = spec.as_str() else {
+        let Some(path) = spec.as_str() else {
             continue;
         };
-        ran = true;
-        let script = if rel_script.starts_with('/') {
-            PathBuf::from(rel_script)
-        } else {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rel_script)
-        };
+        let mut script = PathBuf::from(path);
+        if !script.is_absolute() {
+            script = aor_store::account_home()?.join(script);
+        }
+        scripts.push((name, script));
+    }
+    let rt = open_runtime_at(database)?;
+    if scripts.is_empty() {
+        println!("no auto_update tools enabled in {}", cfg_path.display());
+        return Ok(());
+    }
+    for (name, script) in scripts {
         let detail = serde_json::json!({"tool": name, "script": script});
         let findings = rt.dispatch(&Event::new(EventKind::ToolCall, detail))?;
         let out = render_findings(&findings);
@@ -179,9 +178,7 @@ fn run_updates() -> aor::Result<()> {
             println!("update {name}: refused");
             continue;
         }
-        let status = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script)
+        let status = std::process::Command::new(&script)
             .status()
             .map_err(|e| aor::Error::msg(format!("launch {name}: {e}")))?;
         let code = status.code().unwrap_or(-1);
@@ -191,9 +188,6 @@ fn run_updates() -> aor::Result<()> {
             aor::now_ms(),
         )?;
         println!("update {name}: exit {code}");
-    }
-    if !ran {
-        println!("no auto_update tools enabled in {}", cfg_path.display());
     }
     Ok(())
 }
@@ -297,7 +291,7 @@ fn run() -> aor::Result<()> {
         Some("serve") => serve()?,
         Some("update") => run_updates()?,
         Some("verify-chain") => {
-            let store = aor_store::SqliteStore::open(data_home().join("agentops.db"))?;
+            let store = aor_store::SqliteStore::open(aor_store::SqliteStore::default_path()?)?;
             let report = store.verify_chain()?;
             println!(
                 "checked={} legacy={} broken_at={}",

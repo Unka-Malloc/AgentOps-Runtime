@@ -63,6 +63,76 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn missing_or_relative_data_roots_never_use_the_working_directory() {
+    let fixture = Fixture::new();
+    for arg in ["records", "update", "verify-chain"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aor"));
+        cmd.current_dir(&fixture.root)
+            .arg(arg)
+            .env_remove("AGENTOPS_HOME")
+            .env_remove("HOME")
+            .env_remove("USERPROFILE");
+        assert!(!cmd.output().unwrap().status.success());
+        for value in ["", ".", "relative"] {
+            let output = cmd
+                .env("AGENTOPS_HOME", value)
+                .env("HOME", value)
+                .env("USERPROFILE", value)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("AGENTOPS_HOME"));
+        }
+    }
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+    let fallback = fixture.root.join("account");
+    assert!(Command::new(env!("CARGO_BIN_EXE_aor"))
+        .arg("records")
+        .current_dir(&fixture.root)
+        .env_remove("AGENTOPS_HOME")
+        .env("HOME", "")
+        .env("USERPROFILE", &fallback)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(fallback.join(".agentops/agentops.db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_updater_requires_an_account_and_runs_as_one_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let account = fixture.root.join("account");
+    fs::create_dir(&account).unwrap();
+    let name = "update tool; echo shell";
+    let script = account.join(name);
+    fs::write(&script, "#!/bin/sh\nprintf ok > ran\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fixture.root.join("config.json"),
+        json!({"auto_update":{"demo": name}}).to_string(),
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aor"));
+    cmd.arg("update")
+        .current_dir(&fixture.root)
+        .env("AGENTOPS_HOME", &fixture.root)
+        .env_remove("HOME")
+        .env_remove("USERPROFILE");
+    assert!(!cmd.output().unwrap().status.success());
+    assert!(!fixture.root.join("ran").exists());
+    let output = cmd.env("HOME", account).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(fixture.root.join("ran")).unwrap(), b"ok");
+}
+
 fn result(reply: &Value, id: Value) -> &Value {
     assert_eq!(reply.as_object().expect("reply object").len(), 2);
     assert_eq!(reply.get("id"), Some(&id));

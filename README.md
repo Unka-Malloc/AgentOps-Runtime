@@ -169,8 +169,12 @@ The CLI's SQLite store is the single source of truth — `records`
 dashboards and any vault export are read-only projections. Existing
 ledgers and curated notes migrate through `aor import`.
 
-The CLI uses `AGENTOPS_HOME`, or `~/.agentops` when unset. `aor-store`
-owns its schema and migrations; do not point the CLI at another service's
+The CLI uses an absolute `AGENTOPS_HOME`, or `.agentops` under an absolute
+`HOME` or `USERPROFILE` when the override is unset or empty. Without a
+valid root, store access and updates fail. `auto_update` entries name
+executables, not shell commands; relative paths require an account home.
+`aor-store` commits each migration with its ledger row and SQLite header
+and refuses newer database formats. Do not point the CLI at another service's
 managed database. An embedded host supplies the `Store` and `ArtifactSink`
 boundaries and owns their durability.
 
